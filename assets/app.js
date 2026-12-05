@@ -270,6 +270,9 @@ async function enterApp(user) {
 
 function leaveApp() {
   disconnectMqtt();
+  closeDrawer();
+  for (const cb of pending.values()) cb(null);
+  pending.clear();
   devices.clear();
   events.length = 0;
   state.profile = null;
@@ -357,11 +360,17 @@ $("#form-signup").addEventListener("submit", async (ev) => {
         await deleteUser(user).catch(() => {}); // Don't leave an account without a profile
         throw e;
       }
-      await sendEmailVerification(user);
+      let verifyErr = null;
+      try {
+        await sendEmailVerification(user);
+      } catch (ve) {
+        verifyErr = ve;
+      }
       logActivity("SIGN_UP", `Account created for ${email} on the web`);
       f.reset();
       showAuth("verify");
       $('#form-verify [data-role="email"]').textContent = email;
+      if (verifyErr) formMsg($("#form-verify"), `Account created, but could not send verification email: ${friendlyError(verifyErr)}`);
     } catch (e) {
       formMsg(f, friendlyError(e));
     } finally {
@@ -493,8 +502,8 @@ function nudgeReconnect() {
   if (!mq.client.connected) mq.client.reconnect();
 }
 document.addEventListener("visibilitychange", () => document.visibilityState === "visible" && nudgeReconnect());
-window.addEventListener("online", () => { setConn(mq.status === "live" ? "live" : "connecting"); nudgeReconnect(); });
-window.addEventListener("offline", () => mq.status !== "unset" && setConn("offline"));
+window.addEventListener("online", () => { if (mq.status === "offline") setConn("connecting"); nudgeReconnect(); });
+window.addEventListener("offline", () => { if (mq.status !== "unset" && mq.status !== "auth") setConn("offline"); });
 
 function parseJson(text) {
   try { return JSON.parse(text); } catch { return null; }
@@ -549,6 +558,7 @@ function gasLevel(r) {
 
 function onReading(p) {
   const d = getDevice(p.device || "legacy");
+  const hasTs = typeof p.ts === "number" && p.ts > 0;
   const r = {
     t: typeof p.temperature === "number" ? p.temperature : null,
     h: typeof p.humidity === "number" ? p.humidity : null,
@@ -557,15 +567,22 @@ function onReading(p) {
     ok: p.sensor_ok ?? typeof p.temperature === "number",
     warmup: !!p.warmup,
     buffered: !!p.buffered,
-    ts: p.ts ? p.ts * 1000 : Date.now(),
+    ts: hasTs ? p.ts * 1000 : Date.now(),
   };
-  // Buffered readings arrive late: keep the list ordered and don't let them override "latest"
+  // Buffered readings arrive late: keep the list ordered and don't let them override "latest".
+  // If a buffered reading was recorded before SNTP synced (no ts), don't treat it as newer than live data.
   const list = d.readings;
-  if (!list.length || r.ts >= list[list.length - 1].ts) list.push(r);
-  else list.splice(list.findIndex((x) => x.ts > r.ts), 0, r);
+  if (r.buffered && !hasTs && list.length) {
+    r.ts = list[0].ts - 1;
+    list.unshift(r);
+  } else if (!list.length || r.ts >= list[list.length - 1].ts) {
+    list.push(r);
+  } else {
+    list.splice(list.findIndex((x) => x.ts > r.ts), 0, r);
+  }
   if (list.length > 1500) list.splice(0, list.length - 1500);
   d.lastSeen = Date.now();
-  if (!d.latest || r.ts >= d.latest.ts) {
+  if (!d.latest || ((!r.buffered || hasTs) && r.ts >= d.latest.ts)) {
     d.latest = r;
     // Alerts on transitions only
     const level = gasLevel(r);
@@ -591,6 +608,8 @@ function sendCommand(id, body, timeoutMs = 12000) {
   }
   return new Promise((resolve) => {
     const key = `${id}|${body.op}`;
+    const prev = pending.get(key);
+    if (prev) prev(null);
     const timer = setTimeout(() => { pending.delete(key); resolve(null); }, timeoutMs);
     pending.set(key, (r) => { clearTimeout(timer); resolve(r); });
     mq.client.publish(topicFor(TOPICS.command, id), JSON.stringify(body), { qos: 1 });
@@ -1097,11 +1116,18 @@ function testBroker(host, port, username, password) {
     const c = mqtt.connect(`wss://${host}:${port}${BROKER.wsPath}`, {
       username, password, clientId: "web-test-" + Math.random().toString(16).slice(2, 8), reconnectPeriod: 0, connectTimeout: 10000,
     });
-    const done = (err) => { c.end(true); err ? reject(err) : resolve(); };
+    let settled = false;
+    const timer = setTimeout(() => done(userError("Timed out connecting to the broker. Check the host and port.")), 11000);
+    const done = (err) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      c.end(true);
+      err ? reject(err) : resolve();
+    };
     c.on("connect", () => done());
     c.on("error", (e) => done(userError(/not authori|bad user/i.test(e?.message || "") || e?.code === 4 || e?.code === 5
       ? "Wrong username or password" : "Could not reach the broker. Check the host and port.")));
-    setTimeout(() => done(userError("Timed out connecting to the broker. Check the host and port.")), 11000);
   });
 }
 
